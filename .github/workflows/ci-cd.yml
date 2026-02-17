@@ -1,0 +1,192 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  quality:
+    name: Code Quality & Tests
+    runs-on: ubuntu-latest
+    
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: hospital
+          POSTGRES_PASSWORD: secret
+          POSTGRES_DB: hospital_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Run TypeScript type check
+        run: npm run type-check
+
+      - name: Setup test environment
+        run: |
+          cp .env.example .env.local
+          echo "DATABASE_URL=postgresql://hospital:secret@localhost:5432/hospital_test" >> .env.local
+          echo "REDIS_URL=redis://localhost:6379" >> .env.local
+
+      - name: Generate Prisma client
+        run: npm run prisma:generate
+
+      - name: Run database migrations
+        run: npx prisma migrate deploy
+        env:
+          DATABASE_URL: postgresql://hospital:secret@localhost:5432/hospital_test
+
+      - name: Run unit tests
+        run: npm test -- --coverage --watchAll=false
+        env:
+          NODE_ENV: test
+          DATABASE_URL: postgresql://hospital:secret@localhost:5432/hospital_test
+          REDIS_URL: redis://localhost:6379
+
+      - name: Upload coverage reports
+        uses: codecov/codecov-action@v3
+        with:
+          file: ./coverage/lcov.info
+          flags: unittests
+          name: codecov-umbrella
+
+  build-and-deploy:
+    name: Build & Deploy
+    needs: quality
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build application
+        run: npm run build
+        env:
+          NODE_ENV: production
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-south-1
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker image
+        run: |
+          docker build -t hospital-queue:${{ github.sha }} .
+          docker tag hospital-queue:${{ github.sha }} ${{ steps.login-ecr.outputs.registry }}/hospital-queue:${{ github.sha }}
+          docker tag hospital-queue:${{ github.sha }} ${{ steps.login-ecr.outputs.registry }}/hospital-queue:latest
+
+      - name: Push Docker image to ECR
+        run: |
+          docker push ${{ steps.login-ecr.outputs.registry }}/hospital-queue:${{ github.sha }}
+          docker push ${{ steps.login-ecr.outputs.registry }}/hospital-queue:latest
+
+      - name: Deploy to ECS
+        run: |
+          aws ecs update-service \
+            --cluster hospital-cluster \
+            --service hospital-service \
+            --force-new-deployment \
+            --region ap-south-1
+
+      - name: Wait for deployment
+        run: |
+          aws ecs wait services-stable \
+            --cluster hospital-cluster \
+            --services hospital-service \
+            --region ap-south-1
+
+      - name: Smoke test
+        run: |
+          sleep 30
+          curl --fail --max-time 30 https://your-domain.com/api/health || exit 1
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          echo "Deployment failed, initiating rollback..."
+          # Get the previous task definition
+          PREVIOUS_TASK_DEF=$(aws ecs describe-services \
+            --cluster hospital-cluster \
+            --services hospital-service \
+            --query 'services[0].deployments[1].taskDefinition' \
+            --output text \
+            --region ap-south-1)
+          
+          if [ "$PREVIOUS_TASK_DEF" != "None" ]; then
+            aws ecs update-service \
+              --cluster hospital-cluster \
+              --service hospital-service \
+              --task-definition $PREVIOUS_TASK_DEF \
+              --region ap-south-1
+          fi
+
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+
+      - name: Upload Trivy scan results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v2
+        with:
+          sarif_file: 'trivy-results.sarif'
