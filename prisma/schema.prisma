@@ -1,0 +1,87 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum DoctorSpecialty {
+  GENERAL_MEDICINE
+  GASTROENTEROLOGY
+  CARDIOLOGY
+  DERMATOLOGY
+  ORTHOPAEDICS
+  PAEDIATRICS
+  GYNAECOLOGY
+  ENT
+}
+
+enum AppointmentStatus {
+  BOOKED
+  CHECKED_IN
+  IN_PROGRESS
+  COMPLETED
+  NO_SHOW
+  CANCELLED
+}
+
+enum AdminRole {
+  ADMIN
+  DOCTOR
+  RECEPTIONIST
+}
+
+model Doctor {
+  id                  String          @id @default(uuid())
+  name                String
+  specialty           DoctorSpecialty
+  slotDurationMinutes Int             @default(15)
+  startTime           String          // "09:00"
+  endTime             String          // "17:00"
+  availableDays       Int[]           // [1,2,3,4,5] = Mon-Fri (0=Sun)
+  isActive            Boolean         @default(true)
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+
+  appointments        Appointment[]
+
+  @@index([specialty])
+}
+
+model WhatsAppUser {
+  id          String       @id @default(uuid())
+  phoneNumber String       @unique
+  name        String?
+  createdAt   DateTime     @default(now())
+
+  appointments Appointment[]
+
+  @@index([phoneNumber])
+}
+
+model Appointment {
+  id              String            @id @default(uuid())
+  doctorId        String
+  whatsappUserId  String
+  date            DateTime          @db.Date
+  timeSlot        String            // "10:00"
+  tokenNumber     Int
+  symptomsText    String
+  isVoiceBooking  Boolean           @default(false)
+  transcription   String?
+  status          AppointmentStatus @default(BOOKED)
+  doctorNotes     String?
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  doctor          Doctor            @relation(fields: [doctorId], references: [id])
+  whatsappUser    WhatsAppUser      @relation(fields: [whatsappUserId], references: [id])
+
+  @@index([doctorId, date])
+  @@index([date, status])
+  @@unique([doctorId, date, timeSlot])        // Prevent double booking at DB level
+  @@unique([doctorId, date, tokenNumber])     // Enforce token uniqueness per doctor/day
+}
+
